@@ -280,17 +280,112 @@ impl Tree {
 
     /// Reconstruct a node's full path by walking `parent` links back to the
     /// root and rejoining the stored name components.
+    ///
+    /// The walk stops *at* the root and anchors on the root path as given on
+    /// the command line, because a node only stores its final component: the
+    /// root node of `fsz docs/x` is named `x`, so rebuilding from names alone
+    /// would yield `x/child` — a path resolved against the cwd rather than the
+    /// directory actually being scanned.
     pub fn path_of(&self, idx: usize) -> PathBuf {
         let mut parts: Vec<&OsString> = Vec::new();
         let mut cur = Some(idx);
         while let Some(i) = cur {
+            if i == self.root_idx {
+                break;
+            }
             parts.push(&self.nodes[i].name);
             cur = self.nodes[i].parent;
         }
-        let mut path = PathBuf::new();
+        let mut path = self.root.clone();
         for name in parts.into_iter().rev() {
             path.push(name);
         }
         path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a throwaway directory holding one file and one subdirectory,
+    /// returning the root to scan. Callers remove it when they're done.
+    fn fixture(at: PathBuf) -> PathBuf {
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(at.join("sub")).unwrap();
+        std::fs::write(at.join("file.txt"), vec![b'x'; 4096]).unwrap();
+        std::fs::write(at.join("sub/nested.txt"), vec![b'y'; 4096]).unwrap();
+        at
+    }
+
+    fn child_named(tree: &Tree, parent: usize, name: &str) -> usize {
+        tree.nodes[parent]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| tree.nodes[c].name == name)
+            .expect("child not found")
+    }
+
+    /// `path_of` must stay anchored on the root as given, not on the root's
+    /// final component — otherwise a multi-component root like `docs/x`
+    /// rebuilds as `x/...` and resolves against the cwd instead.
+    #[test]
+    fn path_of_keeps_multi_component_root_prefix() {
+        // Relative and nested, mirroring `fsz target/<dir>/data` from the
+        // crate root (where `cargo test` runs).
+        let root = fixture(PathBuf::from("target/fsz-test-relative/data"));
+        let tree = Tree::build(&root, SizeMode::Allocated, |_| {});
+
+        assert_eq!(tree.path_of(tree.root_idx), root);
+
+        let file = child_named(&tree, tree.root_idx, "file.txt");
+        assert_eq!(
+            tree.path_of(file),
+            PathBuf::from("target/fsz-test-relative/data/file.txt")
+        );
+
+        let sub = child_named(&tree, tree.root_idx, "sub");
+        let nested = child_named(&tree, sub, "nested.txt");
+        assert_eq!(
+            tree.path_of(nested),
+            PathBuf::from("target/fsz-test-relative/data/sub/nested.txt")
+        );
+
+        let _ = std::fs::remove_dir_all("target/fsz-test-relative");
+    }
+
+    /// The same prefix loss broke absolute roots too: `/a/b` rebuilt as `b`.
+    #[test]
+    fn path_of_keeps_absolute_root_prefix() {
+        let root = fixture(std::env::temp_dir().join("fsz-test-absolute/data"));
+        let tree = Tree::build(&root, SizeMode::Allocated, |_| {});
+
+        let file = child_named(&tree, tree.root_idx, "file.txt");
+        assert_eq!(tree.path_of(file), root.join("file.txt"));
+
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Deleting from a multi-component root must hit the file under that root
+    /// and shrink every ancestor's total.
+    #[test]
+    fn delete_resolves_against_the_scanned_root() {
+        let root = fixture(std::env::temp_dir().join("fsz-test-delete/data"));
+        let mut tree = Tree::build(&root, SizeMode::Allocated, |_| {});
+
+        let sub = child_named(&tree, tree.root_idx, "sub");
+        let freed = tree.nodes[sub].total_size;
+        let before = tree.nodes[tree.root_idx].total_size;
+        assert!(freed > 0, "fixture should have measurable size");
+
+        tree.delete(sub).unwrap();
+
+        assert!(!root.join("sub").exists(), "subdirectory should be gone");
+        assert!(root.join("file.txt").exists(), "sibling must survive");
+        assert_eq!(tree.nodes[tree.root_idx].total_size, before - freed);
+        assert!(!tree.nodes[tree.root_idx].children.contains(&sub));
+
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }
