@@ -250,22 +250,14 @@ impl Tree {
         children
     }
 
-    /// Remove `idx` from disk and detach it from the tree. Directories go via
-    /// `remove_dir_all` (contents and all), everything else via `remove_file`;
-    /// `symlink_metadata` keeps us from following a symlinked directory and
-    /// deleting its target's contents. On success the node is unlinked from its
-    /// parent and its `total_size` is subtracted from every ancestor, so the
-    /// bars and header stay correct without a rescan. The node itself stays in
-    /// the arena, just unreferenced — indices elsewhere remain valid.
-    pub fn delete(&mut self, idx: usize) -> io::Result<()> {
-        let path = self.path_of(idx);
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
-        }
-
+    /// Unlink `idx` from its parent and subtract its `total_size` from every
+    /// ancestor, so the bars and header stay correct without a rescan. Call
+    /// only after [`remove_path`] reports the path is gone from disk — the two
+    /// are split so the slow filesystem half can run on a worker thread.
+    ///
+    /// The node itself stays in the arena, just unreferenced — indices held
+    /// elsewhere remain valid.
+    pub fn detach(&mut self, idx: usize) {
         let freed = self.nodes[idx].total_size;
         if let Some(parent) = self.nodes[idx].parent {
             self.nodes[parent].children.retain(|&c| c != idx);
@@ -275,7 +267,6 @@ impl Tree {
                 cur = self.nodes[i].parent;
             }
         }
-        Ok(())
     }
 
     /// Reconstruct a node's full path by walking `parent` links back to the
@@ -301,6 +292,19 @@ impl Tree {
             path.push(name);
         }
         path
+    }
+}
+
+/// Remove `path` from disk. Directories go via `remove_dir_all` (contents and
+/// all), everything else via `remove_file`; `symlink_metadata` keeps us from
+/// following a symlinked directory and deleting its target's contents.
+///
+/// Free-standing and owning nothing, so it can be handed to a worker thread.
+pub fn remove_path(path: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
     }
 }
 
@@ -379,7 +383,9 @@ mod tests {
         let before = tree.nodes[tree.root_idx].total_size;
         assert!(freed > 0, "fixture should have measurable size");
 
-        tree.delete(sub).unwrap();
+        // Same two steps the TUI performs, worker half first.
+        remove_path(&tree.path_of(sub)).unwrap();
+        tree.detach(sub);
 
         assert!(!root.join("sub").exists(), "subdirectory should be gone");
         assert!(root.join("file.txt").exists(), "sibling must survive");

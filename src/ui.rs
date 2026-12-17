@@ -1,4 +1,5 @@
-use crate::tree::Tree;
+use crate::SPINNER;
+use crate::tree::{Tree, remove_path};
 use human_bytes::human_bytes;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -7,9 +8,43 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use std::io;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// Width, in cells, of the little size bar drawn in front of each entry.
 const BAR_WIDTH: usize = 16;
+
+/// How long the loop waits for input per frame while a deletion is running —
+/// also the spinner's frame duration.
+const DELETE_TICK: Duration = Duration::from_millis(80);
+
+/// A deletion running on a worker thread.
+///
+/// `remove_dir_all` on a large directory can take minutes, and running it
+/// inline froze the UI mid-popup with no sign anything was happening. The
+/// filesystem work now happens off the UI thread and reports back over `rx`
+/// while the main loop keeps repainting a spinner.
+struct Deletion {
+    /// Node being removed; detached from the tree once the worker reports OK.
+    idx: usize,
+    name: String,
+    /// Bytes the entry accounted for, shown in the popup so a long wait on a
+    /// huge directory reads as expected rather than as a hang.
+    size: u64,
+    /// Row the cursor sat on, restored (clamped) once the list shrinks.
+    row: usize,
+    rx: mpsc::Receiver<io::Result<()>>,
+    started: Instant,
+}
+
+impl Deletion {
+    /// Spinner frame for the elapsed time, so the animation is driven by the
+    /// clock rather than by however often the loop happens to wake.
+    fn frame(&self) -> char {
+        let step = (self.started.elapsed().as_millis() / DELETE_TICK.as_millis()) as usize;
+        SPINNER[step % SPINNER.len()]
+    }
+}
 
 /// Interactive navigator over an already-built [`Tree`]. Holds only a cursor
 /// into the arena (`current` directory + the selected row); the tree itself is
@@ -32,6 +67,9 @@ pub struct App<'a> {
     /// When true, a "delete this?" popup is up and captures all input. Set from
     /// `Ctrl+D`; only an explicit yes actually removes anything from disk.
     confirm_delete: bool,
+    /// Set while a deletion is in flight on a worker thread; captures all input
+    /// and makes the loop wake on a timer to animate the spinner.
+    deleting: Option<Deletion>,
     /// Last delete error, shown in the footer until the next action clears it.
     error: Option<String>,
     quit: bool,
@@ -48,6 +86,7 @@ impl<'a> App<'a> {
             page: 1,
             confirm_quit: false,
             confirm_delete: false,
+            deleting: None,
             error: None,
             quit: false,
         };
@@ -99,31 +138,80 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Delete the highlighted entry from disk and refresh the list, keeping the
-    /// cursor near where it was. On failure the tree is untouched and the error
-    /// is stashed for the footer.
-    fn delete_selected(&mut self) {
+    /// Hand the highlighted entry to a worker thread for removal. Returns at
+    /// once; the main loop then animates a spinner until the worker reports,
+    /// and [`App::poll_delete`] applies the outcome.
+    fn start_delete(&mut self) {
         let Some(child) = self.selected_child() else {
             return;
         };
-        let row = self.state.selected().unwrap_or(0);
-        match self.tree.delete(child) {
+        // Resolve the path up front, on the UI thread: it's derived from the
+        // tree, which the worker can't borrow.
+        let path = self.tree.path_of(child);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(remove_path(&path));
+        });
+
+        self.error = None;
+        self.deleting = Some(Deletion {
+            idx: child,
+            name: self.tree.nodes[child].name.to_string_lossy().into_owned(),
+            size: self.tree.nodes[child].total_size,
+            row: self.state.selected().unwrap_or(0),
+            rx,
+            started: Instant::now(),
+        });
+    }
+
+    /// Wait out one spinner frame of an in-flight deletion, then apply the
+    /// result if the worker has finished. Input is swallowed meanwhile: the
+    /// entry is mid-removal, so acting on the tree would be meaningless.
+    ///
+    /// Only the bookkeeping half of the delete happens here — the disk work is
+    /// already done by the time the worker reports.
+    fn poll_delete(&mut self) -> io::Result<()> {
+        if event::poll(DELETE_TICK)? {
+            let _ = event::read()?;
+        }
+
+        let Some(del) = &self.deleting else {
+            return Ok(());
+        };
+        let result = match del.rx.try_recv() {
+            Ok(result) => result,
+            // Still working — keep the spinner up for another frame.
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            // The worker dropped its sender without reporting, which only
+            // happens if it panicked. Don't wait on it forever.
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::other("delete worker stopped unexpectedly"))
+            }
+        };
+
+        let del = self.deleting.take().expect("checked just above");
+        match result {
             Ok(()) => {
-                self.error = None;
+                self.tree.detach(del.idx);
                 self.children = self.tree.children_by_size(self.current);
                 self.state.select(match self.children.len() {
                     0 => None,
-                    len => Some(row.min(len - 1)),
+                    len => Some(del.row.min(len - 1)),
                 });
             }
             Err(e) => self.error = Some(format!("Delete failed: {e}")),
         }
+        Ok(())
     }
 
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         while !self.quit {
             terminal.draw(|frame| self.draw(frame))?;
-            if let Event::Key(key) = event::read()?
+            // A deletion in flight means waking on a timer to keep the spinner
+            // moving; otherwise there's nothing to animate, so block on input.
+            if self.deleting.is_some() {
+                self.poll_delete()?;
+            } else if let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
             {
                 self.on_key(key.code, key.modifiers);
@@ -149,7 +237,7 @@ impl<'a> App<'a> {
         if self.confirm_delete {
             self.confirm_delete = false;
             if let KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter = code {
-                self.delete_selected();
+                self.start_delete();
             }
             return;
         }
@@ -260,6 +348,46 @@ impl<'a> App<'a> {
         if self.confirm_delete {
             self.draw_delete_popup(frame);
         }
+        if let Some(del) = &self.deleting {
+            self.draw_delete_progress(frame, del);
+        }
+    }
+
+    /// Progress dialog for an in-flight deletion: a spinner, what's going
+    /// away, how big it was and how long it's been running — enough that a
+    /// multi-minute `remove_dir_all` reads as work rather than as a freeze.
+    fn draw_delete_progress(&self, frame: &mut ratatui::Frame, del: &Deletion) {
+        let area = centered_rect(frame.area(), 48, 6);
+        frame.render_widget(Clear, area);
+
+        let body = Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(del.frame().to_string(), Style::default().fg(Color::Yellow)),
+                Span::raw(" Deleting…"),
+            ])
+            .centered(),
+            Line::from(Span::styled(
+                del.name.as_str(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ))
+            .centered(),
+            Line::from(Span::styled(
+                format!(
+                    "{} · {}s",
+                    human_bytes(del.size as f64),
+                    del.started.elapsed().as_secs()
+                ),
+                Style::default().fg(Color::DarkGray),
+            ))
+            .centered(),
+        ])
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Deleting ")
+                .border_style(Style::default().fg(Color::Yellow)),
+        );
+        frame.render_widget(body, area);
     }
 
     /// A centered "delete?" dialog naming the highlighted entry.
