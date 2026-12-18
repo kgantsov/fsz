@@ -49,10 +49,17 @@ pub struct Progress {
 
 /// What a worker reports about one file. Directories report nothing.
 struct FileMeta {
-    /// `(dev, ino)` for hardlink dedup — `None` when the link count is 1 and
-    /// the file therefore can't be a second sighting of anything. Skipping
-    /// those keeps the dedup set proportional to hardlinks, not to files.
-    link_key: Option<(u64, u64)>,
+    /// `(dev, ino)`, the filesystem's identity for this file, so a file seen
+    /// more than once is counted once.
+    ///
+    /// This must be captured for *every* file, including `nlink == 1`. The
+    /// link count only describes hardlinks, and hardlinks aren't the only way
+    /// one file shows up twice in a single walk: on macOS, `/Users` and
+    /// `/System/Volumes/Data/Users` are the same directory inode (an APFS
+    /// firmlink), so scanning `/` reaches every file on the data volume by two
+    /// paths, each reporting `nlink == 1`. Filtering on the link count double
+    /// counts the entire volume.
+    id: (u64, u64),
     /// Logical bytes (`st_size`).
     apparent: u64,
     /// On-disk bytes (`st_blocks` x 512).
@@ -157,7 +164,7 @@ impl Tree {
                             // 512-byte blocks actually on disk (`st_blocks`).
                             let file = entry.metadata().ok().and_then(|m| {
                                 m.is_file().then(|| FileMeta {
-                                    link_key: (m.nlink() > 1).then(|| (m.dev(), m.ino())),
+                                    id: (m.dev(), m.ino()),
                                     apparent: m.len(),
                                     allocated: m.blocks() * 512,
                                 })
@@ -171,15 +178,15 @@ impl Tree {
             // here when the closure returns, which is what ends the `rx` loop.
         });
 
-        // Holds only multiply-linked files (see [`FileMeta::link_key`]), so on
-        // a typical volume it stays small rather than one key per file.
+        // One key per distinct file, which is the point: see [`FileMeta::id`]
+        // for why this can't be narrowed to multiply-linked files.
         let mut seen: HashSet<(u64, u64)> = HashSet::new();
         let mut progress = Progress::default();
         for (path, file) in rx {
             let idx = tree.intern(&path, file.is_some());
             progress.entries += 1;
             if let Some(meta) = file
-                && meta.link_key.is_none_or(|key| seen.insert(key))
+                && seen.insert(meta.id)
             {
                 tree.nodes[idx].own_apparent = meta.apparent;
                 tree.nodes[idx].own_allocated = meta.allocated;
@@ -399,9 +406,10 @@ mod tests {
         let _ = std::fs::remove_dir_all("target/fsz-test-relative");
     }
 
-    /// A file reached through two links must be counted once. The dedup set
-    /// only holds entries whose link count is above 1, so this is the case
-    /// that proves the filter doesn't skip a real duplicate.
+    /// A file reached through two paths must be counted once. A hardlink is
+    /// the only aliasing a test can create portably; the case that actually
+    /// bit was a firmlinked directory, where both sightings report
+    /// `nlink == 1` (see [`FileMeta::id`]).
     #[test]
     fn hardlinked_file_counts_once() {
         let root = fixture(std::env::temp_dir().join("fsz-test-hardlink/data"));
