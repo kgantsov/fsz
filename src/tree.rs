@@ -47,6 +47,24 @@ pub struct Progress {
     pub bytes: u64,
 }
 
+/// What a worker reports about one file. Directories report nothing.
+struct FileMeta {
+    /// `(dev, ino)` for hardlink dedup — `None` when the link count is 1 and
+    /// the file therefore can't be a second sighting of anything. Skipping
+    /// those keeps the dedup set proportional to hardlinks, not to files.
+    link_key: Option<(u64, u64)>,
+    /// Logical bytes (`st_size`).
+    apparent: u64,
+    /// On-disk bytes (`st_blocks` x 512).
+    allocated: u64,
+}
+
+/// How many walked entries may queue ahead of the single-threaded fold. The
+/// walk is parallel and the fold is not, so an unbounded channel lets millions
+/// of records pile up on a large volume — memory that never appears in the
+/// finished tree.
+const CHANNEL_BOUND: usize = 64 * 1024;
+
 /// A single filesystem entry (file or directory) in the arena.
 ///
 /// Nodes reference each other by their index into `Tree::nodes`, never by
@@ -87,7 +105,9 @@ impl Node {
 /// Arena-backed tree: all nodes live in one `Vec`, addressed by `usize`.
 pub struct Tree {
     pub nodes: Vec<Node>,
-    /// Maps a path to its node index. Used only while building; the hot
+    /// Maps a *directory* path to its node index. Files are left out: nothing
+    /// ever interns a child of a leaf, and on a whole-volume scan leaves are
+    /// the bulk of the entries. Freed at the end of [`Tree::build`] — the hot
     /// interactive path uses indices and never touches this.
     index: HashMap<PathBuf, usize>,
     root: PathBuf,
@@ -111,7 +131,7 @@ impl Tree {
         };
 
         // Ensure the root node exists even if the path is empty/unreadable.
-        tree.root_idx = tree.intern(root);
+        tree.root_idx = tree.intern(root, false);
 
         // Phase 1 — walk in parallel on a dedicated thread. This is the
         // I/O-bound half (directory reads and a `stat` per entry), so we let
@@ -121,7 +141,7 @@ impl Tree {
         // Phase 2 fold records *as they arrive*, which is what makes live
         // progress possible — otherwise the whole walk would finish before the
         // caller heard a thing.
-        let (tx, rx) = mpsc::channel::<(PathBuf, Option<(u64, u64, u64, u64)>)>();
+        let (tx, rx) = mpsc::sync_channel::<(PathBuf, Option<FileMeta>)>(CHANNEL_BOUND);
         let walk_root = root.to_path_buf();
         let walker = std::thread::spawn(move || {
             WalkBuilder::new(&walk_root)
@@ -131,14 +151,16 @@ impl Tree {
                     let tx = tx.clone();
                     Box::new(move |result| {
                         if let Ok(entry) = result {
-                            // For files, capture (dev, ino, apparent, allocated);
-                            // dirs send None. Apparent is `len()` (`st_size`);
-                            // allocated is the 512-byte blocks actually on disk
-                            // (`st_blocks`). Both ride along so the mode can flip
-                            // later without re-walking the filesystem.
+                            // Dirs send None. Both sizes ride along so the mode
+                            // can flip later without re-walking the filesystem:
+                            // apparent is `len()` (`st_size`), allocated is the
+                            // 512-byte blocks actually on disk (`st_blocks`).
                             let file = entry.metadata().ok().and_then(|m| {
-                                m.is_file()
-                                    .then(|| (m.dev(), m.ino(), m.len(), m.blocks() * 512))
+                                m.is_file().then(|| FileMeta {
+                                    link_key: (m.nlink() > 1).then(|| (m.dev(), m.ino())),
+                                    apparent: m.len(),
+                                    allocated: m.blocks() * 512,
+                                })
                             });
                             let _ = tx.send((entry.path().to_path_buf(), file));
                         }
@@ -149,25 +171,33 @@ impl Tree {
             // here when the closure returns, which is what ends the `rx` loop.
         });
 
+        // Holds only multiply-linked files (see [`FileMeta::link_key`]), so on
+        // a typical volume it stays small rather than one key per file.
         let mut seen: HashSet<(u64, u64)> = HashSet::new();
         let mut progress = Progress::default();
         for (path, file) in rx {
-            let idx = tree.intern(&path);
+            let idx = tree.intern(&path, file.is_some());
             progress.entries += 1;
-            if let Some((dev, ino, apparent, allocated)) = file
-                && seen.insert((dev, ino))
+            if let Some(meta) = file
+                && meta.link_key.is_none_or(|key| seen.insert(key))
             {
-                tree.nodes[idx].own_apparent = apparent;
-                tree.nodes[idx].own_allocated = allocated;
+                tree.nodes[idx].own_apparent = meta.apparent;
+                tree.nodes[idx].own_allocated = meta.allocated;
                 progress.bytes += match mode {
-                    SizeMode::Apparent => apparent,
-                    SizeMode::Allocated => allocated,
+                    SizeMode::Apparent => meta.apparent,
+                    SizeMode::Allocated => meta.allocated,
                 };
             }
             on_progress(progress);
         }
         // The walk is drained; joining surfaces any panic from a worker thread.
         let _ = walker.join();
+
+        // The path map has done its job, and on a large scan it's the single
+        // biggest allocation in the process — a full second copy of every
+        // directory path, plus table overhead. Hand it back before the TUI
+        // takes over, since nothing reads it again.
+        tree.index = HashMap::new();
 
         tree.compute_totals(tree.root_idx);
         tree
@@ -176,7 +206,11 @@ impl Tree {
     /// Return the index for `path`, creating the node (and any missing
     /// ancestors up to the root) on first sight. Order-independent, so it
     /// doesn't rely on the walker's traversal order.
-    fn intern(&mut self, path: &Path) -> usize {
+    ///
+    /// `is_file` marks a leaf, which is recorded in the arena but kept out of
+    /// the path index — the walk reports each file exactly once and nothing
+    /// looks a file up afterwards.
+    fn intern(&mut self, path: &Path, is_file: bool) -> usize {
         if let Some(&idx) = self.index.get(path) {
             return idx;
         }
@@ -187,7 +221,7 @@ impl Tree {
             None
         } else {
             match path.parent() {
-                Some(p) if !p.as_os_str().is_empty() => Some(self.intern(p)),
+                Some(p) if !p.as_os_str().is_empty() => Some(self.intern(p, false)),
                 _ => None,
             }
         };
@@ -206,7 +240,13 @@ impl Tree {
             children: Vec::new(),
             parent,
         });
-        self.index.insert(path.to_path_buf(), idx);
+        // Ancestors are interned through the index, so only non-leaves need a
+        // key. The root is always indexed: `build` interns it with
+        // `is_file = false` before the walk, which is what lets a file given
+        // directly on the command line match its own walk entry.
+        if !is_file {
+            self.index.insert(path.to_path_buf(), idx);
+        }
 
         if let Some(p) = parent {
             self.nodes[p].children.push(idx);
@@ -357,6 +397,26 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all("target/fsz-test-relative");
+    }
+
+    /// A file reached through two links must be counted once. The dedup set
+    /// only holds entries whose link count is above 1, so this is the case
+    /// that proves the filter doesn't skip a real duplicate.
+    #[test]
+    fn hardlinked_file_counts_once() {
+        let root = fixture(std::env::temp_dir().join("fsz-test-hardlink/data"));
+        let plain = Tree::build(&root, SizeMode::Allocated, |_| {});
+        let before = plain.nodes[plain.root_idx].total_size;
+
+        std::fs::hard_link(root.join("file.txt"), root.join("sub/link.txt")).unwrap();
+        let tree = Tree::build(&root, SizeMode::Allocated, |_| {});
+
+        assert_eq!(
+            tree.nodes[tree.root_idx].total_size, before,
+            "a second link to an existing file must not add bytes"
+        );
+
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// The same prefix loss broke absolute roots too: `/a/b` rebuilt as `b`.
